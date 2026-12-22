@@ -1,0 +1,480 @@
+desc:KROQ Reference Analyzer
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 KROQ
+// @version 0.1.0
+// @author KROQ
+//tags: analysis spectrum reference meter
+// Stereo JSFX for REAPER 7. No network or external libraries.
+// Audio owns the stereo ring and thirty 100 ms meter buckets.
+// Graphics owns the FFT buffers and one pending file import.
+// The project stores three bounded numerical profiles, never source audio.
+// Reject bad files before publishing. Rates outside 32-192 kHz get a warning.
+options:no_meter maxmem=8388608
+in_pin:Left
+in_pin:Right
+out_pin:Left
+out_pin:Right
+slider1:3<1,6,0.5>-Tolerance (dB)
+slider2:1.5<0.25,6,0.25>-Averaging (s)
+slider3:0<0,3,1{FFDP,One,Two,Three}>-Reference
+slider4:0<0,1,1{Fine,Broad}>-View
+
+@init
+ext_noinit=1;
+ext_nodenorm=1;
+gfx_ext_retina=1;
+ring=65536; leftbuf=0; rightbuf=ring;
+fa=2*ring; fb=3*ring; window=4*ring; raw=5*ring;
+sums=6*ring; base=7*ring;
+bands=28; stride=32; nslots=3; saved=base+stride;
+pending=saved+nslots*stride; live=pending+stride; fresh=live+stride;
+meters=fresh+stride; buckets=meters+stride; bucketcount=30;
+refsize=16384; refsr=44100;
+writecount=0; ready=0; importing=0;
+base[28]=-6.794778; base[29]=9.478484; base[30]=-7.339747; base[31]=1;
+// Four banks fit under 8M cells. Only a complete import can swap staging into a slot.
+maxseconds=20; framecap=floor(maxseconds*refsr/refsize);
+banklen=framecap*refsize*2; pool=8*ring;
+banks=buckets+256; lengths=banks+8;peaks=lengths+8;
+stage=pool; si=1;
+loop(nslots,banks[si]=pool+si*banklen;si+=1;);
+base[0]=0.003975207944;
+base[1]=0.031966649766;
+base[2]=0.067414726181;
+base[3]=0.057679382503;
+base[4]=0.091370776751;
+base[5]=0.201371530938;
+base[6]=0.101314206223;
+base[7]=0.074710193795;
+base[8]=0.079556849142;
+base[9]=0.022218481628;
+base[10]=0.015986550586;
+base[11]=0.015360934590;
+base[12]=0.011700864510;
+base[13]=0.012936785778;
+base[14]=0.018948460976;
+base[15]=0.014322155020;
+base[16]=0.016518894943;
+base[17]=0.022360159193;
+base[18]=0.030197223683;
+base[19]=0.030543494469;
+base[20]=0.017470172336;
+base[21]=0.013447659813;
+base[22]=0.012956764332;
+base[23]=0.012138671314;
+base[24]=0.011021861640;
+base[25]=0.008309857635;
+base[26]=0.003529925908;
+base[27]=0.000671558399;
+
+// Calculate cumulative power at a fractional FFT-bin edge.
+function integral(x) local(k) (
+  k=floor(x);
+  sums[k]+(x-k)*(sums[k+1]-sums[k]);
+);
+// Independent channel powers preserve out-of-phase content.
+// Inputs are windowed L/R frames of n samples, aligned to 64k boundaries.
+function analyze(n,rate,dest) local(i,j,acc,prev,edge,cur,nb) (
+  fft_real(fa,n); fft_permute(fa,n/2);
+  fft_real(fb,n); fft_permute(fb,n/2);
+  sums[0]=sums[1]=0; i=1; acc=0;
+  loop(n/2-1,
+    j=2*i;
+    acc+=sqr(fa[j])+sqr(fa[j+1])+sqr(fb[j])+sqr(fb[j+1]);
+    i+=1; sums[i]=acc;
+  );
+  edge=31.25*2^(-1/6)*n/rate;
+  prev=integral(edge+0.5); i=0; nb=0;
+  loop(bands,
+    edge*=2^(1/3);
+    edge+0.5<n/2 ? (
+      cur=integral(edge+0.5);
+      dest[i]=max(0,cur-prev)/sqr(n);
+      nb+=1; prev=cur;
+    ) : dest[i]=0;
+    i+=1;
+  );
+  nb;
+);
+// Initialize a periodic Hann window for a supported FFT size.
+function hann(buf,n) local(i) (
+  i=0; loop(n,buf[i]=0.5-0.5*cos(2*$pi*i/n);i+=1;);
+);
+filewin=window+32768;
+hann(filewin,refsize);
+// Per-channel K weighting. Configure at each rate change; step consumes one sample.
+// Coefficients use the De Man parameterization of the BS.1770 filter stages.
+function configure(fs) instance(b0 b1 b2 a1 a2 c1 c2 z1 z2 z3 z4)
+local(k kk q v u norm) (
+  k=tan($pi*1681.9744509555319/fs); kk=k*k; q=k/0.7071752369554193;
+  v=10^(3.99984385397/20); u=v^0.499666774155;
+  norm=1/(1+q+kk);
+  b0=(v+u*q+kk)*norm; b1=2*(kk-v)*norm; b2=(v-u*q+kk)*norm;
+  a1=2*(kk-1)*norm; a2=(1-q+kk)*norm;
+  k=tan($pi*38.13547087613982/fs); kk=k*k; q=k/0.5003270373253953;
+  c1=2*(kk-1)/(1+q+kk); c2=(1-q+kk)/(1+q+kk);
+  z1=z2=z3=z4=0;
+);
+function step(x) instance(b0 b1 b2 a1 a2 c1 c2 z1 z2 z3 z4)
+local(y z) (
+  y=x*b0+z1; z1=x*b1-y*a1+z2; z2=x*b2-y*a2;
+  z=y+z3; z3=z4-2*y-z*c1; z4=y-z*c2;
+  z;
+);
+// The caller owns each accumulator. Only input power, peak and frame count persist.
+function resetstats() instance(energy square mid side peak samples) (
+  energy=square=mid=side=peak=samples=0;
+);
+function feed(l,r,kl,kr) instance(energy square mid side peak samples) (
+  energy+=kl*kl+kr*kr; square+=l*l+r*r;
+  mid+=sqr(l+r); side+=sqr(l-r);
+  peak=max(peak,max(abs(l),abs(r)));samples+=1;
+);
+function powerdb(x) (10*log10(max(0.000000000001,x)););
+// Report ungated stereo loudness, crest and side/mid in consecutive cells.
+function report(dest) instance(energy square mid side peak samples) (
+  dest[0]=powerdb(energy/max(1,samples))-.691;
+  dest[1]=powerdb(2*samples*peak*peak/max(0.000000000001,square));
+  dest[2]=min(60,max(-60,powerdb(side)-powerdb(mid)));
+);
+// Audio callback. Publish three-second measurements every 100 ms.
+// Sequence stays odd during publication so graphics can skip incomplete readings.
+function closebucket() local(k off) (
+  off=buckets+bucketindex*5;
+  off[0]=chunk.energy; off[1]=chunk.square;off[2]=chunk.mid;
+  off[3]=chunk.side;off[4]=chunk.peak;
+  chunk.resetstats();bucketindex=(bucketindex+1)%bucketcount;
+  filled=min(bucketcount,filled+1);
+  summary.resetstats(); k=0;
+  loop(filled,
+    off=buckets+k*5;
+    summary.energy+=off[0];summary.square+=off[1];
+    summary.mid+=off[2];summary.side+=off[3];
+    summary.peak=max(summary.peak,off[4]);k+=1;
+  );
+  summary.samples=filled*bucketlen;
+  atomic_add(sequence,1);
+  summary.report(meters);meters[3]=filled;
+  atomic_add(sequence,1);
+);
+@serialize
+saving=file_avail(0)<0;
+file_mem(0,saved,nslots*stride);
+file_string(0,#name1);file_string(0,#name2);file_string(0,#name3);
+!saving ? (
+  memset(lengths,0,nslots+1);
+  atomic_set(request,0);
+  measured=ready=0;
+);
+@block
+srate!=audiorate || (play_state!=oldplay && (play_state&1)) ? (
+  audiorate=srate;
+  inL.configure(max(8000,srate));inR.configure(max(8000,srate));
+  bucketlen=max(1,floor(srate*.1+.5)); chunk.resetstats();bucketindex=filled=0;
+  atomic_add(sequence,1);meters[3]=0;atomic_add(sequence,1);
+  epoch=writecount;
+);
+oldplay=play_state;
+
+// One request encodes slot and bank. A short UI lease prevents latched audition.
+// Only the audio thread owns the playhead, gain and crossfade.
+playinghost=play_state;
+play_state!=1 ? (playingB=fadeB=0;atomic_set(locked,0);atomic_set(request,0););
+token=atomic_get(request);
+want=token>0 && play_state==1 && srate>=44100 && srate<=192000 &&
+     time_precise()-atomic_get(heartbeat)<.15;
+want && !playingB ? (
+  which=token%8; ptrB=floor(token/8);
+  which>=1 && which<=nslots && ptrB>=pool && ptrB<=pool+nslots*banklen ? (
+    atomic_set(locked,ptrB);
+    lenB=lengths[which];
+    token==atomic_get(request) && ptrB==banks[which] && lenB>=refsize &&
+    lenB<=banklen/2 && meters[3]==bucketcount && meters[0]>-65 ? (
+      gainB=min(min(4,.97/max(.000001,peaks[which])),10^((meters[0]-base[which*stride+28])/20));
+      playingB=token;phaseB=0;
+    ) : atomic_set(locked,0);
+  );
+);
+want=want && playingB==token;
+deltaB=1/max(1,.015*srate);
+advance=refsr/srate;
+@sample
+idx=writecount%ring;
+leftbuf[idx]=spl0;
+rightbuf[idx]=spl1;
+writecount+=1;
+chunk.feed(spl0,spl1,inL.step(spl0),inR.step(spl1));
+chunk.samples>=bucketlen ? closebucket();
+// Unmodified input feeds the analyzers. Only an audition or its fade writes audio.
+playingB ? (
+  fadeB=max(0,min(1,fadeB+(want ? deltaB : -deltaB)));
+  fadeB>0 ? (
+    ix=floor(phaseB);frac=phaseB-ix;
+    addr=ptrB+2*ix;nextaddr=ix+1<lenB ? addr+2 : ptrB;
+    edgegain=min(1,min(phaseB,lenB-phaseB)/441);
+    bl=(addr[0]+frac*(nextaddr[0]-addr[0]))*gainB*edgegain;
+    br=(addr[1]+frac*(nextaddr[1]-addr[1]))*gainB*edgegain;
+    spl0+=(max(-.98,min(.98,bl))-spl0)*fadeB;
+    spl1+=(max(-.98,min(.98,br))-spl1)*fadeB;
+    phaseB+=advance;phaseB>=lenB ? phaseB-=lenB;
+  ) : (playingB=0;atomic_set(locked,0););
+);
+@gfx 980 600
+// Text and hit testing use native display coordinates.
+function label(x,y,str) (gfx_x=x;gfx_y=y;gfx_drawstr(str););
+function ink() (gfx_set(.90,.94,.99,1););
+function muted() (gfx_set(.58,.67,.75,1););
+function mint() (gfx_set(.20,.86,.78,1););
+function hit(x,y,w,h) (mouse_x>=x && mouse_x<x+w && mouse_y>=y && mouse_y<y+h;);
+function button(x,y,w,h,str,on) local(tw,th,over) (
+  over=hit(x,y,w,h);
+  on ? gfx_set(.07,.27,.27) : over ? gfx_set(.17,.23,.29) : gfx_set(.11,.15,.20);
+  gfx_roundrect(x,y,w,h,5*sc,1);
+  gfx_rect(x+sc,y+sc,w-2*sc,h-2*sc);
+  on ? mint() : ink(); gfx_measurestr(str,tw,th);
+  label(x+(w-tw)/2,y+(h-th)/2,str);
+  over && clicked;
+);
+function ypos(db) (top+min(1,max(0,-db/48))*plotheight;);
+function slotname(which) (
+  which==1 ? #name1 : which==2 ? #name2 : #name3;
+);
+function notice(msg) (strcpy(#status,msg);untiltime=now+4;);
+// Preserve previous targets on rejection and release any open file.
+function finishload(msg) (
+  importing ? file_close(handle);
+  importing=0; notice(msg);
+);
+// Import only short mono or stereo audio, decoded by the host at 44.1 kHz.
+function beginload(path) local(ok,sr,j,slotid) (
+  importing ? finishload("");
+  slotid=floor(slider3);
+  slotid==0 ? (
+    j=1;
+    loop(nslots,slotid==0 && base[j*stride+31]!=1 ? slotid=j;j+=1;);
+  );
+  slotid<1 || slotid>nslots ? notice("Select a numbered slot to replace") :
+  atomic_get(locked)==stage || atomic_get(request)>0 ? notice("Release B before loading") : (
+    handle=file_open(path);
+    handle<0 ? notice("Cannot open file") : (
+      importing=1; sr=refsr; channels='rqsr'; destination=slotid;
+      ok=file_riff(handle,channels,sr);
+      frames=min(framecap,floor(file_avail(handle)/max(1,channels)/refsize));
+      ok<=0 || sr!=refsr || (channels!=1 && channels!=2) || frames<1 ?
+        finishload("Use mono or stereo audio of at least 0.38 s") : (
+        memset(pending,0,stride);doneframes=0;bad=0;
+        refL.configure(sr);refR.configure(sr);clip.resetstats();
+        j=strlen(path)-1;
+        while(j>=0 && str_getchar(path,j)!=47 && str_getchar(path,j)!=92)(j-=1;);
+        strcpy_from(#candidate,path,j+1);
+      );
+    );
+  );
+);
+// Commit only when all frames are valid. Audio remains session-local.
+function publish() local(k,total,cell,oldbank) (
+  total=0;k=0;loop(bands,total+=pending[k];k+=1;);
+  !bad && total>0.000000000001 && total<1000000000000 ? (
+    k=0;loop(bands,pending[k]/=total;k+=1;);
+    clip.report(pending+bands);pending[31]=1;
+    cell=base+destination*stride;
+    memcpy(cell,pending,stride);
+    strcpy(slotname(destination),#candidate);
+    oldbank=banks[destination];banks[destination]=stage;stage=oldbank;
+    peaks[destination]=clip.peak;lengths[destination]=frames*refsize;
+    slider3=destination;sliderchange(slider3);slider_automate(slider3);
+    finishload("Reference ready. Play the mix, then hold B.");
+  ) : finishload("Silent or invalid reference");
+);
+// Bounded work on the graphics thread only, at most two FFT blocks per redraw.
+function loadstep() local(i,j,k,amount,l,r,ptr) (
+  amount=channels*refsize;
+  file_mem(handle,raw,amount)!=amount ? finishload("Audio read failed") : (
+    i=j=0;ptr=stage+doneframes*refsize*2;
+    loop(refsize,
+      l=raw[j];r=raw[j+channels-1];
+      !(abs(l)<=16 && abs(r)<=16) ? (bad=1;l=r=0;);
+      ptr[0]=l;ptr[1]=r;ptr+=2;
+      clip.feed(l,r,refL.step(l),refR.step(r));
+      fa[i]=l*filewin[i];fb[i]=r*filewin[i];
+      i+=1;j+=channels;
+    );
+    analyze(refsize,refsr,fresh);
+    k=0;loop(bands,pending[k]+=fresh[k];k+=1;);
+    doneframes+=1;doneframes>=frames ? publish();
+  );
+);
+now=time_precise();
+gfx_getdropfile(0,#dropped) ? (gfx_getdropfile(-1);beginload(#dropped););
+loop(2,importing ? loadstep(););
+// Consume the newest complete stereo frame. Drop a frame on ring overrun.
+rate=max(1,srate);
+rate!=lastrate || lastepoch!=epoch ? (
+  size=rate>64000 ? 32768 : 16384;
+  hann(window,size); lastrate=rate; lastepoch=epoch; lastcount=epoch; ready=measured=0; valid=bands;
+  while(valid>1 && 31.25*2^((valid-.5)/3)>=rate*.499)(valid-=1;);
+);
+head=writecount;
+supported=rate>=32000 && rate<=192000;
+head-lastcount>=size/4 && head-epoch>=size && supported ? (
+  pos=(head-size)%ring; i=0;
+  loop(size,
+    fa[i]=leftbuf[pos]*window[i];fb[i]=rightbuf[pos]*window[i];
+    i+=1;pos=(pos+1)%ring;
+  );
+  writecount-head<ring-size ? (
+    valid=analyze(size,rate,fresh);
+    power=0;i=0;loop(valid,power+=fresh[i];i+=1;);
+    power>0.0000000001 && power<1000000 ? (
+      weight=ready && now-lastsignal<1 ? 1-exp(-(head-lastcount)/rate/slider2) : 1;
+      i=0;loop(valid,live[i]+=weight*(fresh[i]-live[i]);i+=1;);
+      ready=1;lastsignal=now;
+    );
+  );
+  lastcount=head;
+);
+activeplay=playinghost==1 || playinghost==5;
+seq=atomic_get(sequence);
+!(seq&1) ? (
+  tl=meters[0];tc=meters[1];ts=meters[2];tf=meters[3];
+  seq==atomic_get(sequence) && tf==bucketcount && tl> -80 && activeplay ? (
+    lm=tl;cm=tc;sm=ts;measured=1;
+  );
+);
+sc=max(.1,min(min(gfx_w/900,gfx_h/550),max(1,gfx_ext_retina)));
+w=gfx_w;h=gfx_h;
+clicked=(mouse_cap&1) && !(lastcap&1);lastcap=mouse_cap;
+gfx_set(.041,.061,.09);gfx_rect(0,0,w,h);
+gfx_setfont(1,"Arial",21*sc,'b'); ink();label(22*sc,16*sc,"KROQ   /   REFERENCE");
+gfx_setfont(2,"Arial",14*sc);
+button(w-376*sc,13*sc,86*sc,30*sc,"Broad",slider4==1) ? (slider4=1;slider_automate(slider4););
+button(w-286*sc,13*sc,75*sc,30*sc,"Fine",slider4==0) ? (slider4=0;slider_automate(slider4););
+sprintf(#tol,"± %.1f dB",slider1);
+button(w-198*sc,13*sc,94*sc,30*sc,#tol,0) ? (slider1=slider1>=6 ? 1 : slider1+1;slider_automate(slider1););
+sprintf(#avg,"%.1f s",slider2);
+button(w-98*sc,13*sc,76*sc,30*sc,#avg,0) ? (slider2=slider2>=6 ? .5 : min(6,slider2*2);slider_automate(slider2););
+slider3=max(0,min(nslots,floor(slider3+.5)));slot=0;
+loop(nslots+1,
+  slot==0 ? strcpy(#tab,"FFDP") : sprintf(#tab,"%d   %s",slot,base[slot*stride+31]==1 ? (lengths[slot]>0 ? "Audio" : "Profile") : "Empty");
+  button((22+slot*98)*sc,60*sc,92*sc,29*sc,#tab,slider3==slot) ? (
+    slider3=slot;slider_automate(slider3);
+  );
+  slot+=1;
+);
+target=base+stride*slider3;
+available=target[31]==1;
+mint();
+slider3==0 ? strcpy(#title,"Under and Over It   /   Five Finger Death Punch") :
+  available ? sprintf(#title,"%.40s",slotname(slider3)) : strcpy(#title,"Drop audio here to fill this slot");
+label(23*sc,105*sc,#title);
+active=ready && now-lastsignal<.65;
+// A fresh mouse-down must start every audition. No saved or automated B state.
+canhear=slider3>=1 && slider3<=nslots && available && lengths[slider3]>0 &&
+        measured && active && !importing && rate>=44100 && supported && playinghost==1;
+overB=hit(w-193*sc,58*sc,171*sc,34*sc);
+clicked && overB ? (
+  held=canhear;
+  !canhear ? notice(slider3==0 || !lengths[slider3] ? "Drop audio to enable B" : "Play 3 s at 44.1 kHz or higher first");
+);
+!(mouse_cap&1) || !overB || !canhear || now-lastui>.15 ? held=0;
+lastui=now;
+held ? (
+  atomic_set(heartbeat,now);atomic_set(request,8*banks[slider3]+slider3);
+) : atomic_set(request,0);
+button(w-193*sc,58*sc,171*sc,34*sc,held && atomic_get(locked)>0 ? "B    /    Reference" : "Hold B to listen",held);
+muted();label(w-317*sc,68*sc,held ? "Release for A" : "A    /    Mix");
+ink();label(w-201*sc,105*sc,!supported ? "Use 32 to 192 kHz" : active ? "MIX    Live" : ready ? "MIX    Last frame" : "MIX    Press Play");
+x0=52*sc; x1=w-28*sc; top=147*sc; bottom=h-158*sc;
+plotheight=bottom-top;step=(x1-x0)/(bands-1);
+gfx_set(.059,.088,.12);gfx_rect(x0,top,x1-x0,plotheight);
+gfx_setfont(3,"Arial",13*sc);
+i=0;loop(7,
+  y=ypos(-8*i);gfx_set(.15,.19,.23);gfx_line(x0,y,x1,y);
+  muted();sprintf(#tick,"%d",-8*i);label(15*sc,y-7*sc,#tick);i+=1;
+);
+muted();label(14*sc,124*sc,"dB");
+totalref=totalmix=0;i=0;
+loop(valid,totalref+=target[i];totalmix+=live[i];i+=1;);
+mae=0;counted=0;i=0;
+loop(valid,
+  delta=powerdb(live[i]/max(totalmix,.000000000001))-powerdb(target[i]/max(totalref,.000000000001));
+  target[i]>.00001 || live[i]>totalmix*.00001 ? (mae+=abs(delta); counted+=1;);
+  i+=1;
+);
+mae/=max(1,counted);
+function tint(d) (
+  d>slider1 ? gfx_set(1,.52,.31) : d< -slider1 ? gfx_set(.38,.69,1) : ink();
+);
+function center(x,y,str) local(tw,th) (gfx_measurestr(str,tw,th);label(x-tw/2,y,str););
+hover=-1;mx=mouse_x;
+slider4==0 ? (
+  i=0;loop(10,
+    x=x0+step*3*i;gfx_set(.135,.18,.22);gfx_line(x,top,x,bottom);
+    hz=31.25*2^i;
+    hz>=1000 ? sprintf(#tick,"%dk",hz/1000) : sprintf(#tick,"%.0f",hz);
+    muted();center(x,bottom+8*sc,#tick);i+=1;
+  );
+  hit(x0,top,step*(valid-1),plotheight) ? hover=min(valid-1,max(0,floor(.5+(mx-x0)/step)));
+);
+i=0;groups=slider4 ? 4 : valid;
+loop(groups,
+  a=slider4 ? (i==0 ? 0 : i==1 ? 6 : i==2 ? 13 : 21) : i;
+  b=slider4 ? (i==0 ? 6 : i==1 ? 13 : i==2 ? 21 : valid) : i+1;
+  level=goal=0;j=a;
+  loop(b-a,goal+=target[j];level+=live[j];j+=1;);
+  refdb=powerdb(goal/max(totalref,.000000000001));
+  mixdb=powerdb(level/max(totalmix,.000000000001));
+  diff=mixdb-refdb;
+  ty=ypos(refdb-slider1);by=ypos(refdb+slider1);my=ypos(mixdb);
+  slider4 ? (
+    col=(x1-x0)/4;x=x0+col*i;
+    available ? (gfx_set(.09,.74,.71,.30);gfx_rect(x+4*sc,by,col-8*sc,ty-by););
+    ready ? (available ? tint(diff) : ink();gfx_rect(x+4*sc,my-1*sc,col-8*sc,3*sc););
+    muted();center(x+col/2,bottom+8*sc,i==0 ? "Low" : i==1 ? "Low mid" : i==2 ? "High mid" : "High");
+    hit(x,top,col,plotheight) ? hover=i;
+    ready && available ? (tint(diff);sprintf(#bar,"%+.1f dB",diff);center(x+col/2,top+7*sc,#bar););
+  ) : (
+    x=x0+step*i;
+    i>0 ? (
+      available ? (
+        gfx_set(.09,.74,.71,.25);gfx_triangle(px,pt,px,pb,x,by,x,ty);
+        gfx_set(.19,.8,.74,.72);gfx_line(px,pt,x,ty,1);gfx_line(px,pb,x,by,1);
+      );
+      ready ? (
+        available ? tint(diff) : ink();
+        d=0;loop(max(2,floor(2*sc)),gfx_line(px,pm+d,x,my+d,1);d+=1;);
+      );
+    );
+    px=x;pt=ty;pb=by;pm=my;
+  );
+  hover==i ? (
+    sprintf(#readout,"%.0f - %.0f Hz      Mix vs REF    %+.1f dB",31.25*2^((a-.5)/3),31.25*2^((b-.5)/3),diff);
+  );
+  i+=1;
+);
+gfx_setfont(2);
+function statbox(index,title,value,reference,paired) local(xx,yy,colw) (
+  colw=(w-44*sc)/4;xx=22*sc+index*colw;yy=h-120*sc;
+  gfx_set(.076,.11,.15);gfx_rect(xx,yy,colw-5*sc,66*sc);
+  muted();label(xx+12*sc,yy+9*sc,title);
+  ink();gfx_setfont(1);label(xx+12*sc,yy+31*sc,value);gfx_setfont(2);
+  paired ? (mint();label(xx+92*sc,yy+34*sc,reference););
+);
+function pair(index,title,value,refvalue) (
+  measured ? sprintf(#mixnum,"%.1f",value) : strcpy(#mixnum,"--");
+  sprintf(#refnum,"REF   %.1f",refvalue);
+  statbox(index,title,#mixnum,#refnum,available);
+);
+pair(0,"Loudness   /   LUFS",lm,target[28]);
+pair(1,"Crest   /   dB",cm,target[29]);
+pair(2,"Side : Mid   /   dB",sm,target[30]);
+ready && available ? sprintf(#distance,"%.2f dB",mae) : strcpy(#distance,"--");
+statbox(3,"Mean spectral gap",#distance,"",0);
+muted();
+importing ? sprintf(#info,"Reading  %d%%",100*doneframes/max(1,frames)) :
+now<untiltime ? strcpy(#info,#status) :
+hover>=0 && ready && available ? (ink();strcpy(#info,#readout);) :
+strcpy(#info,"Drop a file on the plot   /   Orange above   •   Blue below");
+label(22*sc,h-32*sc,#info);
+muted();sprintf(#rate,"%.1f kHz    /    Mix 3 s    /    REF clip",rate/1000);
+gfx_measurestr(#rate,tw,th);label(w-22*sc-tw,h-32*sc,#rate);
